@@ -94,29 +94,59 @@ def subtree_mem(p: Proc) -> float:
     return p.mem_mb + sum(c.mem_mb for c in descendants(p))
 
 
-def kill_tree(pid: int, force: bool) -> tuple[int, int, list[str]]:
-    """Kill pid and all descendants (children first). Returns (killed, survivors, errors)."""
+def same_process(proc: psutil.Process, created: float) -> bool:
+    """True if the live process still has the create_time recorded earlier (the PID was not reused)."""
+    try:
+        return created > 0 and abs(proc.create_time() - created) < 0.001
+    except psutil.Error:
+        return False
+
+
+def kill_tree(pid: int, started: float, force: bool) -> tuple[int, int, list[str], int]:
+    """Kill pid and all descendants (children first). `started` is the root's create_time from the snapshot.
+    Every process is re-checked against its create_time right before it is signalled; mismatches are skipped.
+    Returns (killed, survivors, errors, skipped)."""
     errors: list[str] = []
     try:
         root = psutil.Process(pid)
     except psutil.NoSuchProcess:
-        return 0, 0, []
+        return 0, 0, [], 0
+    if not same_process(root, started):
+        return 0, 0, [], 1
     try:
-        targets = root.children(recursive=True)
+        found = root.children(recursive=True)
     except psutil.Error:
-        targets = []
+        found = []
+    created: dict[int, float] = {}
+    targets: list[psutil.Process] = []
+    for t in found:
+        try:
+            created[t.pid] = t.create_time()
+        except psutil.Error:
+            continue
+        targets.append(t)
     targets.append(root)
+    created[root.pid] = started
+    skipped = 0
     sig = signal.SIGKILL if force else signal.SIGTERM
+    signalled: list[psutil.Process] = []
     for t in targets:
+        if not same_process(t, created[t.pid]):
+            skipped += 1
+            continue
         try:
             t.send_signal(sig)
+            signalled.append(t)
         except psutil.NoSuchProcess:
             pass
         except psutil.AccessDenied:
             errors.append(f"{t.pid}: permission denied")
-    gone, alive = psutil.wait_procs(targets, timeout=1.0 if force else TERM_GRACE_SECONDS)
+    gone, alive = psutil.wait_procs(signalled, timeout=1.0 if force else TERM_GRACE_SECONDS)
     if alive and not force:
         for t in alive:
+            if not same_process(t, created[t.pid]):
+                skipped += 1
+                continue
             try:
                 t.kill()
             except psutil.NoSuchProcess:
@@ -125,7 +155,7 @@ def kill_tree(pid: int, force: bool) -> tuple[int, int, list[str]]:
                 errors.append(f"{t.pid}: permission denied")
         gone2, alive = psutil.wait_procs(alive, timeout=1.0)
         gone = gone + gone2
-    return len(gone), len(alive), errors
+    return len(gone), len(alive), errors, skipped
 
 
 # ----------------------------------------------------------------------------- rendering helpers
@@ -582,9 +612,11 @@ class ThTop(App):
 
     @work(thread=True)
     def _do_kill(self, p: Proc, force: bool) -> None:
-        killed, alive, errors = kill_tree(p.pid, force)
+        killed, alive, errors, skipped = kill_tree(p.pid, p.started, force)
         msg = f"{p.name} ({p.pid}): killed {killed}, survived {alive}"
-        sev = "information" if alive == 0 and not errors else "warning"
+        if skipped:
+            msg += f", skipped {skipped} (process changed)"
+        sev = "information" if alive == 0 and not errors and not skipped else "warning"
         if errors:
             msg += " | " + "; ".join(errors[:3])
         self.call_from_thread(self.notify, msg, severity=sev, timeout=6, title="kill tree")
